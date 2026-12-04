@@ -1,0 +1,26 @@
+$kind: http-request
+name: Compare - 1 image avant / 1 après
+description: "Sélectionnez un fichier pour before et after, puis Send."
+url: "{{baseUrl}}/inspect/compare"
+method: POST
+body:
+  type: formdata
+  content:
+    - type: file
+      key: before
+      src: []
+      description: "Photo AVANT"
+    - type: file
+      key: after
+      src: []
+      description: "Photo APRÈS"
+    - type: text
+      key: similarity_threshold
+      value: "0.35"
+    - type: text
+      key: min_anomaly_area
+      value: "120"
+    - type: text
+      key: isolate_car
+      value: "true"
+order: 2000

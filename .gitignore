@@ -1,13 +1,44 @@
+# Python
 __pycache__/
 *.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+
+# Virtual env / local tools
+.venv/
+venv/
+env/
+
+# Local logs / temp
 *.log
 api_log.txt
-.streamlit/
-.venv/
-datasets/
 test_copy.txt
 extract_cardd.py
+smoke_*.py
+_smoke_*.py
+_fix_*.py
+
+# Local data / images (never publish personal datasets)
+datasets/
 *.zip
 *.jpg
 *.jpeg
 *.png
+*.webp
+*.bmp
+
+# Secrets / local env
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# Postman local workspace metadata (keep collection folder tracked)
+.postman/
+postman/
+
+# Streamlit local
+.streamlit/

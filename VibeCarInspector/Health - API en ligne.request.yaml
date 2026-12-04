@@ -1,0 +1,6 @@
+$kind: http-request
+name: Health - API en ligne
+description: "Vérifie que l'API répond. Réponse attendue: 200 OK."
+url: "{{baseUrl}}/health"
+method: GET
+order: 1000

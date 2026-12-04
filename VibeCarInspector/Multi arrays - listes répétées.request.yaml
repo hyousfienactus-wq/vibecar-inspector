@@ -1,0 +1,39 @@
+$kind: http-request
+name: Multi arrays - listes répétées
+description: "Alternative simple: répétez before_images et after_images."
+url: "{{baseUrl}}/inspect/multi-arrays"
+method: POST
+body:
+  type: formdata
+  content:
+    - type: file
+      key: before_images
+      src: []
+    - type: file
+      key: before_images
+      src: []
+    - type: file
+      key: before_images
+      src: []
+    - type: file
+      key: after_images
+      src: []
+    - type: file
+      key: after_images
+      src: []
+    - type: file
+      key: after_images
+      src: []
+    - type: text
+      key: faces
+      value: "front,back,left"
+    - type: text
+      key: similarity_threshold
+      value: "0.35"
+    - type: text
+      key: min_anomaly_area
+      value: "120"
+    - type: text
+      key: isolate_car
+      value: "true"
+order: 4000

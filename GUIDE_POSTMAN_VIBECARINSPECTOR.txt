@@ -17,8 +17,8 @@ Code : C:\siliad\api.py  (endpoints aux lignes indiquées plus bas)
   répétables quand vous avez plusieurs photos d'une même face.
 - Les erreurs sont retournées en JSON avec un message clair (400 / 500).
 - requirements.txt contient maintenant fastapi, uvicorn et python-multipart.
-- Un fichier collection Postman est fourni :
-  VibeCarInspector.postman_collection.json
+- Une collection Postman v3 (YAML) est fournie dans le dossier :
+  VibeCarInspector/   (format compatible Postman Local Mode v3)
 
 Endpoints disponibles :
   GET  /                    Informations API
@@ -53,12 +53,17 @@ Important : avec Postman Web, localhost nécessite le "Postman Agent" installé
 et démarré (en haut à droite de l'interface). Sinon, utilisez Postman Desktop,
 plus simple pour tester une API locale.
 
-Option A - Importer la collection fournie (recommandé) :
+Option A - Utiliser la collection v3 fournie (recommandé, Local Mode) :
   1. Ouvrez Postman.
-  2. Cliquez sur Import.
-  3. Sélectionnez :
-     C:\siliad\VibeCarInspector.postman_collection.json
+  2. Dans le panneau de gauche, cliquez sur "Local" (ou ouvrez le dossier projet).
+  3. Ouvrez le dossier :
+     C:\siliad\VibeCarInspector
+     (Postman détecte automatiquement les fichiers *.request.yaml v3)
   4. La collection "VibeCarInspector" apparaît avec 4 requêtes prêtes.
+
+Option A2 - Si votre Postman accepte encore l'import JSON :
+  1. Importez le fichier JSON s'il est présent.
+  2. Sinon, utilisez directement le dossier v3 ci-dessus (recommandé).
 
 Option B - Créer la requête manuellement :
   1. New > HTTP Request.
@@ -282,7 +287,7 @@ C:\siliad\api.py :
 11) EXEMPLE DE SÉQUENCE COMPLÈTE POUR VOTRE PARTENAIRE
 --------------------------------------------------------------------------------
 1. Lancer l'API.
-2. Importer VibeCarInspector.postman_collection.json dans Postman.
+2. Dans Postman (mode Local), ouvrir le dossier de collection C:\siliad\VibeCarInspector.
 3. Envoyer GET Health -> doit répondre 200.
 4. Ouvrir "Multi - 4 faces voiture (clés répétables)".
 5. Remplacer les 8 fichiers par les photos de la même voiture :

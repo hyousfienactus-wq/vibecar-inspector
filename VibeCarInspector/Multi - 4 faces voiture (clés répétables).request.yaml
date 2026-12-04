@@ -1,0 +1,53 @@
+$kind: http-request
+name: Multi - 4 faces voiture (clés répétables)
+description: "Répétez la même clé pour plusieurs images d'une même face. Les paires sont comparées dans l'ordre."
+url: "{{baseUrl}}/inspect/multi"
+method: POST
+body:
+  type: formdata
+  content:
+    - type: text
+      key: vehicle_id
+      value: CAR-001
+    - type: file
+      key: before_front
+      src: []
+    - type: file
+      key: before_front
+      src: []
+      description: "2e photo de l'avant (facultatif)"
+    - type: file
+      key: before_back
+      src: []
+    - type: file
+      key: before_left
+      src: []
+    - type: file
+      key: before_right
+      src: []
+    - type: file
+      key: after_front
+      src: []
+    - type: file
+      key: after_front
+      src: []
+      description: "2e photo de l'après (facultatif)"
+    - type: file
+      key: after_back
+      src: []
+    - type: file
+      key: after_left
+      src: []
+    - type: file
+      key: after_right
+      src: []
+    - type: text
+      key: similarity_threshold
+      value: "0.35"
+    - type: text
+      key: min_anomaly_area
+      value: "120"
+    - type: text
+      key: isolate_car
+      value: "true"
+order: 3000

@@ -1,6 +1,6 @@
 $kind: http-request
 name: Compare - 1 image avant / 1 après
-description: "Sélectionnez un fichier pour before et after, puis Send."
+description: Sélectionnez un fichier pour before et after, puis Send.
 url: "{{baseUrl}}/inspect/compare"
 method: POST
 body:
@@ -9,14 +9,14 @@ body:
     - type: file
       key: before
       src: []
-      description: "Photo AVANT"
+      description: Photo AVANT
     - type: file
       key: after
       src: []
-      description: "Photo APRÈS"
+      description: Photo APRÈS
     - type: text
       key: similarity_threshold
-      value: "0.35"
+      value: "0.08"
     - type: text
       key: min_anomaly_area
       value: "120"

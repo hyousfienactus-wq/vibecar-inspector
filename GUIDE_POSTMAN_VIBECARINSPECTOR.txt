@@ -102,7 +102,7 @@ Tableau à remplir dans Postman :
   --------------------  -------  ---------------------------------------------
   before                File     votre photo AVANT (ex: before_front.jpg)
   after                 File     votre photo APRÈS (ex: after_front.jpg)
-  similarity_threshold  Text     0.35
+  similarity_threshold  Text     0.08
   min_anomaly_area      Text     120
   isolate_car           Text     true
 
@@ -229,10 +229,13 @@ plus d'images que de labels.
 --------------------------------------------------------------------------------
 8) PARAMÈTRES UTILES
 --------------------------------------------------------------------------------
-  similarity_threshold (0.0 à 1.0, défaut 0.35)
+  similarity_threshold (0.0 à 1.0, défaut 0.08)
+      Plancher de distance cosinus entre patchs DINOv2 : en dessous, la
+      différence est traitée comme du bruit d'alignement.
       Plus la valeur est haute, plus l'API ignore les petites différences.
-      Utilisez 0.25 si vous voulez détecter de fines rayures.
-      Utilisez 0.50 si vous voulez seulement les dommages importants.
+      0.05 - 0.08 : défaut équilibré (rayures et dommages subtils inclus).
+      0.15 - 0.25 : ne conserve que les dommages marqués.
+      > 0.35 : très strict, risque de manquer les dégâts légers.
 
   min_anomaly_area (défaut 120 px)
       Augmentez (ex: 400) pour supprimer le bruit.

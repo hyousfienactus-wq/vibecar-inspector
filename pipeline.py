@@ -2,16 +2,19 @@
 
 Pipeline stages (ML best practices applied throughout):
 
-  1. Spatial Alignment Engine  -- SIFT (nfeatures=5000) + RANSAC homography,
+  1. Spatial Alignment Engine  -- SIFT (nfeatures=5000) + MAGSAC++ homography,
      with affine / identity fallback so the pipeline never crashes on
      feature-poor frames.
   2. Visual Backbone           -- self-supervised ``facebook/dinov2-base``,
-     run under ``torch.inference_mode()``, ``eval()`` and FP16 on CUDA to cut
-     VRAM usage and latency; patch embeddings come from the last hidden state.
-  3. Latent Anomaly Map        -- patch-level cosine distance, Gaussian
-     smoothing and spatial (min-max) normalization, exposed as a JET heatmap.
-  4. Thresholding & Contours   -- adaptive ``mean + k*std`` thresholding,
-     connected-component bounding boxes ranked by relative embedding energy.
+     dynamic resolution (448 px -> 32x32 patch grid), run under
+     ``torch.inference_mode()``, ``eval()`` and FP16 on CUDA to cut VRAM usage
+     and latency; patch embeddings come from the last hidden state.
+  3. Latent Anomaly Map        -- absolute patch-level cosine distance with an
+     absolute noise floor, Gaussian smoothing and zero-anchored display scaling
+     (no min-max stretching), exposed as a JET heatmap.
+  4. Thresholding & Contours   -- robust median + k*MAD segmentation on the
+     absolute distance map, residual-based box refinement, and structural
+     before/after attribution of new / repaired / existing damage.
 
 All heavy tensors are released back to the GPU pool after use
 (``torch.cuda.empty_cache``); numpy/cv2 stages stay vectorized.
@@ -113,10 +116,12 @@ class InspectionResult:
 DINOV2_MODEL: str = "facebook/dinov2-base"
 DEFAULT_PATCH_SIZE: int = 14  # DINOv2 images are embeded on a 14px grid
 SIFT_NFEATURES: int = 5000
-LOWE_RATIO: float = 0.75
-RANSAC_REPROJ_THRESH: float = 5.0
+LOWE_RATIO: float = 0.70
+RANSAC_REPROJ_THRESH: float = 3.0
 MIN_MATCHES_HOMOGRAPHY: int = 10
 MIN_MATCHES_AFFINE: int = 4
+EMBED_SIZE: int = 448  # 32x32 DINOv2 patch grid (4x finer than 224)
+MIN_ABS_DISTANCE: float = 0.05  # cosine distance below this is alignment noise
 EPS: float = 1e-9
 _YOLO_CAR_CLASS: int = 2  # COCO class "car"
 STATE_NEW = "new"
@@ -146,7 +151,10 @@ class VibeCarInspector:
     gaussian_sigma:
         Gaussian kernel sigma applied to the anomaly map (pixels).
     threshold_k:
-        Multiplier of the heatmap std for the adaptive ``mean + k*std`` threshold.
+        Multiplier of the MAD (median absolute deviation) for robust
+        segmentation of the absolute cosine-distance map.
+    embed_size:
+        Square input side fed to DINOv2 (448 -> 32x32 patches, 616 -> 44x44).
     min_area_ratio:
         Minimum connected-component area, as a fraction of image area.
     """
@@ -159,13 +167,16 @@ class VibeCarInspector:
         model: Optional[torch.nn.Module] = None,
         processor: Optional[object] = None,
         max_side: int = 1024,
-        gaussian_sigma: float = 2.0,
-        threshold_k: float = 2.5,
+        embed_size: int = EMBED_SIZE,
+        gaussian_sigma: float = 1.5,
+        threshold_k: float = 2.0,
         min_area_ratio: float = 5e-4,
         classify_ratio: float = 1.35,
         classify_floor: float = 0.5,
     ) -> None:
         self.max_side = max_side
+        self.embed_size = embed_size
+        self._letterbox: Optional[Tuple[int, int, int, int]] = None
         self.gaussian_sigma = gaussian_sigma
         self.threshold_k = threshold_k
         self.min_area_ratio = min_area_ratio
@@ -192,10 +203,10 @@ class VibeCarInspector:
         self.model.to(self.device, dtype=self.dtype).eval()
         self._infer = torch.inference_mode()
 
-        crop = self.processor.crop_size
+        crop = getattr(self.processor, "crop_size", {"height": 224, "width": 224})
         self._base = int(crop.get("width", crop.get("height", 224)))
         self._patch = int(getattr(self.model.config, "patch_size", DEFAULT_PATCH_SIZE))
-        self._grid = self._base // self._patch
+        self._grid = self.embed_size // self._patch
         self._warmup()
 
     # ------------------------------------------------------------------ utils
@@ -217,7 +228,8 @@ class VibeCarInspector:
     def _warmup(self) -> None:
         """Run one dummy forward pass so cuBLAS/cuDNN are latency-baked once."""
         with self._infer:
-            dummy = torch.zeros(1, 3, self._base, self._base, device=self.device, dtype=self.dtype)
+            dummy = torch.zeros(1, 3, self.embed_size, self.embed_size,
+                                device=self.device, dtype=self.dtype)
             _ = self.model(dummy.pixel_values if hasattr(dummy, "pixel_values") else dummy)
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
@@ -293,10 +305,11 @@ class VibeCarInspector:
                 print(f"[align] few matches ({len(good)}) -> identity fallback")
             return result
 
-        # Nominal path: homography via RANSAC.
+        # Nominal path: homography via MAGSAC++ (more robust to outlier matches).
         pts_s = np.float32([kp_s[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
         pts_t = np.float32([kp_t[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-        H, inl = cv2.findHomography(pts_t, pts_s, cv2.RANSAC, RANSAC_REPROJ_THRESH)
+        method = getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+        H, inl = cv2.findHomography(pts_t, pts_s, method, RANSAC_REPROJ_THRESH)
 
         if H is None or inl is None or int(inl.sum()) < MIN_MATCHES_AFFINE:
             print(f"[align] homography rejected -> identity fallback ({len(good)} matches)")
@@ -314,12 +327,32 @@ class VibeCarInspector:
     # ------------------------------------------------------------------ comp 2
 
     def embed(self, image_bgr: np.ndarray) -> torch.Tensor:
-        """Return DINOv2 patch embeddings from the last hidden state.
+        """Return high-resolution DINOv2 patch embeddings from the last layer.
 
-        Returns a ``(grid, grid, D)`` half/float tensor on the compute device.
+        The image is letterboxed to ``embed_size`` x ``embed_size`` (default
+        448 -> 32x32 patches, 4x finer than 224) so small damages can be
+        localized precisely without aspect-ratio distortion.
         """
-        rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
-        inputs = self.processor(images=rgb, return_tensors="pt")
+        h, w = image_bgr.shape[:2]
+        scale = self.embed_size / max(h, w)
+        nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        resized = cv2.resize(image_bgr, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        pad_y, pad_x = self.embed_size - nh, self.embed_size - nw
+        if pad_y or pad_x:
+            fill = tuple(int(v) for v in np.median(resized.reshape(-1, 3), axis=0))
+            square = cv2.copyMakeBorder(
+                resized, pad_y // 2, pad_y - pad_y // 2,
+                pad_x // 2, pad_x - pad_x // 2,
+                cv2.BORDER_CONSTANT, value=fill,
+            )
+        else:
+            square = resized
+        # Remember letterbox geometry so the patch grid can be mapped back
+        # onto the original content without stretching the padding borders.
+        self._letterbox = (pad_x // 2, pad_y // 2, nw, nh)
+        rgb = cv2.cvtColor(square, cv2.COLOR_BGR2RGB)
+        inputs = self.processor(images=rgb, do_resize=False, do_center_crop=False,
+                                return_tensors="pt")
         px = inputs.pixel_values.to(self.device, dtype=self.dtype)
         with self._infer:
             out = self.model(px)
@@ -330,6 +363,51 @@ class VibeCarInspector:
 
     # ------------------------------------------------------------------ comp 3
 
+    def anomaly_distance_map(
+        self,
+        emb_ref: torch.Tensor,
+        emb_tgt: torch.Tensor,
+        size: Optional[Tuple[int, int]] = None,
+        distance_floor: float = 0.0,
+    ) -> np.ndarray:
+        """Absolute, smoothed patch-level cosine distance map (0..1 scale)."""
+        a = F.normalize(emb_ref.float().reshape(-1, emb_ref.shape[-1]), dim=-1)
+        b = F.normalize(emb_tgt.float().reshape(-1, emb_tgt.shape[-1]), dim=-1)
+        cosine = (a * b).sum(dim=-1)
+        distance = torch.clamp(1.0 - cosine, min=0.0, max=1.0)
+        if distance_floor > 0.0:
+            distance = distance.masked_fill(distance < distance_floor, 0.0)
+        map_small = distance.reshape(self._grid, self._grid).cpu().numpy().astype(np.float32)
+        # Remove letterbox padding in patch-grid coordinates before upscaling.
+        lb = getattr(self, "_letterbox", None)
+        if lb is not None:
+            px0, py0, nw, nh = lb
+            patch = self.embed_size / self._grid
+            gx0 = int(round(px0 / patch))
+            gy0 = int(round(py0 / patch))
+            gw = max(1, min(self._grid - gx0, int(round(nw / patch))))
+            gh = max(1, min(self._grid - gy0, int(round(nh / patch))))
+            map_small = map_small[gy0 : gy0 + gh, gx0 : gx0 + gw]
+        if size is None:
+            size = (map_small.shape[0], map_small.shape[1])
+        dist = cv2.resize(map_small, (size[1], size[0]), interpolation=cv2.INTER_LINEAR)
+        return cv2.GaussianBlur(dist, (0, 0), self.gaussian_sigma).astype(np.float32)
+
+    @staticmethod
+    def heatmap_from_distance(dist: np.ndarray) -> np.ndarray:
+        """Display heatmap in 0..1, scaled by the strongest *real* anomaly.
+
+        Contrary to min-max stretching, the zero point stays at zero: two
+        identical images produce a black heatmap instead of false red regions.
+        """
+        pos = dist[dist > 0]
+        if pos.size < 8:
+            return np.zeros_like(dist)
+        hi = float(np.percentile(pos, 99))
+        if hi < 1e-4:
+            return np.zeros_like(dist)
+        return np.clip(dist / hi, 0.0, 1.0).astype(np.float32)
+
     def anomaly_heatmap(
         self,
         emb_ref: torch.Tensor,
@@ -337,31 +415,10 @@ class VibeCarInspector:
         size: Optional[Tuple[int, int]] = None,
         distance_floor: float = 0.0,
     ) -> np.ndarray:
-        """Patch-level cosine distance -> smoothed, spatially-normalized map.
-
-        ``size`` is ``(height, width)`` of the final heatmap; defaults to the
-        aligned image size. ``distance_floor`` zeroes every raw cosine-distance
-        below the cutoff (similarity threshold) before normalization.
-        """
-        a = F.normalize(emb_ref.float().reshape(-1, emb_ref.shape[-1]), dim=-1)
-        b = F.normalize(emb_tgt.float().reshape(-1, emb_tgt.shape[-1]), dim=-1)
-        cosine = (a * b).sum(dim=-1)                       # fully vectorized
-        distance = torch.clamp(1.0 - cosine, min=0.0, max=1.0)
-        if distance_floor > 0.0:
-            distance = distance.masked_fill(distance < distance_floor, 0.0)
-        map_small = distance.reshape(self._grid, self._grid).cpu().numpy().astype(np.float32)
-
-        if size is None:
-            size = (map_small.shape[0], map_small.shape[1])
-        heat = cv2.resize(map_small, (size[1], size[0]), interpolation=cv2.INTER_LINEAR)
-        heat = cv2.GaussianBlur(heat, (0, 0), self.gaussian_sigma)  # single-pass smoothing
-        lo, hi = float(heat.min()), float(heat.max())
-        if hi - lo < 1e-3:
-            return np.zeros_like(heat)                       # nothing differs: no anomaly
-        hi = float(np.percentile(heat, 99))                  # robust high end
-        lo = float(np.percentile(heat, 1))                   # robust low end
-        heat = np.clip((heat - lo) / (hi - lo + EPS), 0.0, 1.0)  # spatial normalization
-        return heat.astype(np.float32)
+        """Patch-level cosine distance converted to a display heatmap."""
+        dist = self.anomaly_distance_map(emb_ref, emb_tgt, size=size,
+                                         distance_floor=distance_floor)
+        return self.heatmap_from_distance(dist)
 
     def overlay(self, image_bgr: np.ndarray, heat: np.ndarray) -> np.ndarray:
         """Fuse the latent heatmap onto the image as a JET thermal overlay."""
@@ -370,45 +427,149 @@ class VibeCarInspector:
 
     # ------------------------------------------------------------------ comp 4
 
-    def detect_regions(self, heat: np.ndarray, min_area_px: Optional[int] = None) -> Tuple[np.ndarray, List[AnomalyRegion]]:
-        """Adaptive thresholding + connected components -> ranked bboxes."""
-        thr = float(heat.mean()) + self.threshold_k * float(heat.std())
-        mask = np.uint8(heat > thr) * 255
+    def detect_regions(
+        self,
+        heat: np.ndarray,
+        min_area_px: Optional[int] = None,
+        raw_distance: Optional[np.ndarray] = None,
+        abs_threshold: Optional[float] = None,
+    ) -> Tuple[np.ndarray, List[AnomalyRegion]]:
+        """Robust thresholding + connected components -> tight ranked bboxes.
 
-        n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        When ``raw_distance`` is given, the segmentation is driven by the
+        absolute cosine distance (median + k*MAD), not by a stretched display
+        heatmap: this removes false positives caused by alignment noise.
+        """
+        if raw_distance is not None:
+            pos = raw_distance[raw_distance > 0]
+            floor = max(abs_threshold or 0.0, MIN_ABS_DISTANCE * 0.5)
+            if pos.size < 8:
+                return np.zeros_like(raw_distance, dtype=np.uint8), []
+            med = float(np.median(pos))
+            mad = float(np.median(np.abs(pos - med))) * 1.4826
+            thr = max(floor, med + self.threshold_k * mad)
+            score_map = raw_distance
+            scale = max(float(np.percentile(pos, 99)), floor * 2, EPS)
+            binary = np.uint8(raw_distance > thr) * 255
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+        else:
+            thr = float(heat.mean()) + self.threshold_k * float(heat.std())
+            score_map = heat
+            scale = float(heat.max()) + EPS
+            binary = np.uint8(heat > thr) * 255
+
         if min_area_px is not None:
             min_area = max(16, int(min_area_px))
         else:
             min_area = max(16, int(self.min_area_ratio * heat.shape[0] * heat.shape[1]))
-        global_max = float(heat.max()) + EPS
-        regions: List[AnomalyRegion] = []
 
+        n, _, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        regions: List[AnomalyRegion] = []
         for i in range(1, n):
             x, y, w, h, area = stats[i]
             if area < min_area:
                 continue
-            comp = mask[y : y + h, x : x + w] == 255
+            comp = binary[y : y + h, x : x + w] == 255
             if not comp.any():
                 continue
-            intensity = float(heat[y : y + h, x : x + w][comp].mean())
-            score = min(1.0, intensity / global_max)
+            intensity = float(score_map[y : y + h, x : x + w][comp].mean())
+            if raw_distance is not None and intensity < floor:
+                continue
+            score = min(1.0, intensity / scale)
             regions.append(AnomalyRegion(x=int(x), y=int(y), w=int(w), h=int(h),
                                          score=score, area=int(area)))
 
         regions.sort(key=lambda r: r.score, reverse=True)
-        return mask, regions
+        return binary, regions
 
     # ---------------------------------------------------- damage attribution
 
     @staticmethod
+    def _refine_regions(
+        img_before: np.ndarray,
+        img_after: np.ndarray,
+        regions: List[AnomalyRegion],
+    ) -> List[AnomalyRegion]:
+        """Tighten DINOv2 patch boxes using the aligned before/after pixel residual.
+
+        DINOv2 embeddings localize damage at patch granularity (14 px in the
+        embedding grid), which dilates boxes by ~20-40 px. Inside each candidate
+        region only, we look at the actual structural change between the two
+        aligned images and keep the connected component that overlaps the
+        candidate the most. Global lighting or alignment drift cannot create
+        new boxes here: refinement only shrinks/moves existing candidates.
+        """
+        if not regions:
+            return regions
+        h, w = img_before.shape[:2]
+        gb = cv2.cvtColor(img_before, cv2.COLOR_BGR2GRAY)
+        ga = cv2.cvtColor(img_after, cv2.COLOR_BGR2GRAY)
+        diff = cv2.GaussianBlur(cv2.absdiff(gb, ga), (3, 3), 0)
+        refined: List[AnomalyRegion] = []
+        for r in regions:
+            pad = 12
+            x0, y0 = max(0, r.x - pad), max(0, r.y - pad)
+            x1, y1 = min(w, r.x + r.w + pad), min(h, r.y + r.h + pad)
+            roi = diff[y0:y1, x0:x1]
+            if roi.size < 16:
+                refined.append(r)
+                continue
+            otsu, bw = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            if otsu < 18:
+                refined.append(r)  # weak pixel residual: trust the embedding box
+                continue
+            bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+            n, _, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+            if n <= 1:
+                refined.append(r)
+                continue
+            rx0, ry0 = max(0, r.x - x0), max(0, r.y - y0)
+            rx1, ry1 = min(roi.shape[1], r.x + r.w - x0), min(roi.shape[0], r.y + r.h - y0)
+            best, best_overlap = -1, 0
+            for i in range(1, n):
+                cx, cy, cw_, ch_, area = stats[i]
+                ox0, oy0 = max(rx0, cx), max(ry0, cy)
+                ox1, oy1 = min(rx1, cx + cw_), min(ry1, cy + ch_)
+                overlap = max(0, ox1 - ox0) * max(0, oy1 - oy0)
+                if overlap > best_overlap:
+                    best, best_overlap = i, overlap
+            if best < 0 or best_overlap < 16:
+                refined.append(r)
+                continue
+            cx, cy, cw_, ch_, area = stats[best]
+            cx0, cy0 = max(0, x0 + cx - 3), max(0, y0 + cy - 3)
+            cx1, cy1 = min(w, x0 + cx + cw_ + 3), min(h, y0 + cy + ch_ + 3)
+            nw_, nh_ = cx1 - cx0, cy1 - cy0
+            if nw_ < 3 or nh_ < 3 or nw_ * nh_ < max(16, int(0.15 * r.area)):
+                refined.append(r)
+                continue
+            refined.append(AnomalyRegion(x=int(cx0), y=int(cy0), w=int(nw_), h=int(nh_),
+                                         score=r.score, area=int(nw_ * nh_)))
+        return refined
+
+    @staticmethod
     def _defectness(gray: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> float:
-        """Local gradient energy / luminance noise -> 'damage-likeness' score."""
+        """Structural disruption of the ROI relative to its surrounding body.
+
+        A dent/scratch breaks the local appearance of the panel: its mean
+        luminance differs from the surrounding ring and its edge energy rises.
+        Comparing this score on both aligned images tells which side carries
+        the defect (new, repaired) or whether both do (existing).
+        """
+        roi = gray[y0:y1, x0:x1]
+        if roi.size == 0:
+            return 0.0
+        mask = np.zeros(gray.shape, np.uint8)
+        mask[y0:y1, x0:x1] = 255
+        ring = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))) - mask
+        ctx = float(gray[ring > 0].mean()) if np.any(ring > 0) else float(roi.mean())
+        contrast = abs(float(roi.mean()) - ctx)
         gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-        mag = cv2.magnitude(gx, gy)
-        roi_m = mag[y0:y1, x0:x1]
-        roi_g = gray[y0:y1, x0:x1]
-        return float(roi_m.mean()) / (float(roi_g.std()) + 8.0)
+        grad = float(cv2.magnitude(gx, gy)[y0:y1, x0:x1].mean())
+        return contrast + 0.15 * grad + 0.25 * float(roi.std())
 
     @staticmethod
     def classify_damages(
@@ -615,12 +776,16 @@ class VibeCarInspector:
             times["embedding"] = time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            heat_crop = self.anomaly_heatmap(
+            dist_crop = self.anomaly_distance_map(
                 emb_ref, emb_src,
                 size=work.shape[:2],
                 distance_floor=similarity_threshold,
             )
-            mask_bin, regions = self.detect_regions(heat_crop, min_area_px=min_area_px)
+            heat_crop = self.heatmap_from_distance(dist_crop)
+            mask_bin, regions = self.detect_regions(
+                heat_crop, min_area_px=min_area_px,
+                raw_distance=dist_crop, abs_threshold=similarity_threshold,
+            )
 
             y_off, x_off = offset
             if offset != (0, 0) and heat_crop.shape[0] > 0 and heat_crop.shape[1] > 0:
@@ -646,13 +811,20 @@ class VibeCarInspector:
             emb_ref, emb_src = self.embed(src), self.embed(alignment.warped)
             times["embedding"] = time.perf_counter() - t0
             t0 = time.perf_counter()
-            heat_crop = self.anomaly_heatmap(
+            dist_crop = self.anomaly_distance_map(
                 emb_ref, emb_src,
                 size=work.shape[:2],
                 distance_floor=similarity_threshold,
             )
-            mask_bin, regions = self.detect_regions(heat_crop, min_area_px=min_area_px)
+            heat_crop = self.heatmap_from_distance(dist_crop)
+            mask_bin, regions = self.detect_regions(
+                heat_crop, min_area_px=min_area_px,
+                raw_distance=dist_crop, abs_threshold=similarity_threshold,
+            )
             heat, mask = heat_crop, mask_bin
+
+        # Tighten DINOv2 patch boxes to the real structural change.
+        regions = self._refine_regions(src, alignment.warped, regions)
 
         # Damage attribution: which image actually carries the defect?
         states: List[str] = []

@@ -19,6 +19,7 @@ extract_cardd.py
 smoke_*.py
 _smoke_*.py
 _fix_*.py
+_test_*.py
 
 # Local data / images (never publish personal datasets)
 datasets/
@@ -42,3 +43,12 @@ postman/
 
 # Streamlit local
 .streamlit/
+
+# Local stage deliverables (personal/school documents, never publish)
+*.pdf
+Page_de_garde_Stage_SILIAD.pdf
+page_de_garde_stage.html
+linkedin_post.html
+LINKEDIN_POST_TEXTE.txt
+capture_ml.html
+capture_ml_square.html

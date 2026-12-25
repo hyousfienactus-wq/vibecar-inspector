@@ -245,7 +245,7 @@ with st.sidebar:
     st.header(":gear: Hyperparamètres")
     similarity_threshold = st.slider(
         "Similarity Threshold",
-        min_value=0.0, max_value=1.0, value=0.35, step=0.05,
+        min_value=0.0, max_value=1.0, value=0.08, step=0.01,
         help="Seuil de coupure de la distance cosinus : les patchs dont la "
              "distance est sous ce seuil sont considérés comme conformes.",
     )

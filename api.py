@@ -255,7 +255,7 @@ def health() -> Dict[str, Any]:
 async def inspect_compare(
     before: UploadFile = File(..., description="Photo AVANT (référence)"),
     after: UploadFile = File(..., description="Photo APRÈS (à inspecter)"),
-    similarity_threshold: float = Form(0.35, ge=0.0, le=1.0),
+    similarity_threshold: float = Form(0.08, ge=0.0, le=1.0),
     min_anomaly_area: int = Form(120, ge=16),
     isolate_car: bool = Form(True),
 ) -> Dict[str, Any]:
@@ -276,7 +276,7 @@ async def inspect_multi(
     after_back: List[UploadFile] = File(default=[], description="APRÈS face arrière (répétable)"),
     after_left: List[UploadFile] = File(default=[], description="APRÈS côté gauche (répétable)"),
     after_right: List[UploadFile] = File(default=[], description="APRÈS côté droit (répétable)"),
-    similarity_threshold: float = Form(0.35, ge=0.0, le=1.0),
+    similarity_threshold: float = Form(0.08, ge=0.0, le=1.0),
     min_anomaly_area: int = Form(120, ge=16),
     isolate_car: bool = Form(True),
 ) -> Dict[str, Any]:
@@ -319,7 +319,7 @@ async def inspect_multi_arrays(
     before_images: List[UploadFile] = File(default=[], description="Toutes les images AVANT (répétable)"),
     after_images: List[UploadFile] = File(default=[], description="Toutes les images APRÈS (répétable)"),
     faces: str = Form("front,back,left,right", description="Labels cyclés: front,back,left,right"),
-    similarity_threshold: float = Form(0.35, ge=0.0, le=1.0),
+    similarity_threshold: float = Form(0.08, ge=0.0, le=1.0),
     min_anomaly_area: int = Form(120, ge=16),
     isolate_car: bool = Form(True),
 ) -> Dict[str, Any]:

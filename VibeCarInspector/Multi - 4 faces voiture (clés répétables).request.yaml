@@ -43,7 +43,7 @@ body:
       src: []
     - type: text
       key: similarity_threshold
-      value: "0.35"
+      value: "0.08"
     - type: text
       key: min_anomaly_area
       value: "120"
